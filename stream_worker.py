@@ -1,8 +1,16 @@
 #!/usr/bin/env python3
-"""Generic zero-disk Hugging Face -> S3/OSS multipart streaming worker.
+"""Zero-disk Hugging Face -> Aliyun OSS distributed streaming engine (v2: Full Queue).
 
-All bucket, prefix, manifest, and credential settings are injected via environment variables.
-Supports cross-session Multipart Upload resume and optimistic lock coordination.
+All bucket, prefix, queue config, and credential settings are injected via environment variables.
+Supports:
+- Priority P0: AgiBotWorld-Beta proprio_stats/*.tar (joint actions)
+- Dual-track scheduling:
+  * `w*` workers prioritize AgiBotWorld-Beta observations/*.tar & parameters/*.tar, then remaining HF queue jobs.
+  * `q*` workers prioritize proprio_stats/*.tar, then all 14 remaining HF queue jobs (KRVLA, RDT, TRex, ActionNet,
+    LeRobot_v3, YAM, FineART, RH20T, LET-Base, OXE_67, AgiBot2026_extra, RoboCOIN_820, ABC-130k), then assist observations.
+- Large files (>64 MiB): file-level optimistic lock + 16 MiB Range -> OSS Multipart Upload with cross-worker resume.
+- Small/medium files (<=64 MiB): 200-file batch locks + 20-thread keep-alive PUT pipeline (zero lock overhead).
+- Strict pruning of simulation & hidden build dirs (.git, .cache, .dataset_build, .denseprompt_merge, exclude_prefixes).
 """
 from __future__ import annotations
 
@@ -13,6 +21,7 @@ import http.client
 import json
 import os
 import random
+import re
 import socket
 import ssl
 import sys
@@ -35,19 +44,25 @@ OSS_AK = os.environ.get("OSS_AK", "").strip()
 OSS_SK = os.environ.get("OSS_SK", "").strip()
 HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
 MANIFEST_KEY = os.environ.get("MANIFEST_KEY", "").strip()
-OBS_SUBDIR = os.environ.get("OBS_SUBDIR", "AgiBotWorld-Beta/observations/").strip()
-PARAM_SUBDIR = os.environ.get("PARAM_SUBDIR", "AgiBotWorld-Beta/parameters/").strip()
+QUEUE_JSON_KEY = os.environ.get("QUEUE_JSON_KEY", "").strip()
 
 PART_SIZE = int(os.environ.get("PART_MB", "16")) * 1024 * 1024
+LARGE_THRESHOLD = 64 * 1024 * 1024
+SMALL_BATCH_SIZE = 200
 CONCURRENCY = int(os.environ.get("CONCURRENCY", "12"))
+SMALL_CONCURRENCY = int(os.environ.get("SMALL_CONCURRENCY", "20"))
 LOCK_TTL_SEC = int(os.environ.get("LOCK_TTL_SEC", "360"))
-MAX_RUNTIME_SEC = int(os.environ.get("MAX_RUNTIME_SEC", "19500"))  # 5h25m graceful stop for CI runners
+MAX_RUNTIME_SEC = int(os.environ.get("MAX_RUNTIME_SEC", "19800"))
 
 WORKER_ID = os.environ.get("WORKER_ID", f"{socket.gethostname()}-{random.randint(1000, 9999)}")
+WORKER_TRACK = os.environ.get("WORKER_TRACK", "queue" if "-q" in WORKER_ID else "agibot").strip()
 BOOT_TS = time.time()
 
 SSL_CTX = ssl.create_default_context(cafile=CA_FILE) if CA_FILE else ssl.create_default_context()
 _TLS_LOCAL = threading.local()
+
+SKIP_DIR_NAMES = {".git", ".cache", ".dataset_build", ".denseprompt_merge", "__pycache__"}
+SKIP_COMPLETED_JOBS = {"02a_AgiBotWorld2026_ms", "07a_RoboMIND2.0_ms", "07b_RoboMIND1.0_ms", "09_Galaxea"}
 
 
 def log(msg: str) -> None:
@@ -152,10 +167,13 @@ def oss_get_bytes(key: str, allow_404: bool = False) -> bytes | None:
     return data
 
 
-def oss_put_json(key: str, obj: dict) -> None:
+def oss_put_bytes(key: str, raw: bytes, content_type: str = "application/octet-stream") -> None:
     qkey = "/" + urllib.parse.quote(key, safe="/")
-    raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-    oss_call("PUT", qkey, f"/{OSS_BUCKET}/{key}", body=raw, content_type="application/json", timeout=30.0)
+    oss_call("PUT", qkey, f"/{OSS_BUCKET}/{key}", body=raw, content_type=content_type, timeout=90.0)
+
+
+def oss_put_json(key: str, obj: dict) -> None:
+    oss_put_bytes(key, json.dumps(obj, ensure_ascii=False).encode("utf-8"), "application/json")
 
 
 def oss_list_prefix(prefix: str) -> dict[str, int]:
@@ -276,13 +294,15 @@ class SignedUrlCache:
             return url
 
     def _resolve(self) -> str:
-        path = f"/datasets/{self.repo_id}/resolve/{self.revision}/{urllib.parse.quote(self.rel_path, safe='/')}"
+        qrev = urllib.parse.quote(self.revision, safe="")
+        qpath = urllib.parse.quote(self.rel_path, safe="/")
+        path = f"/datasets/{self.repo_id}/resolve/{qrev}/{qpath}"
         cur_host = "huggingface.co"
         cur_path = path
         for _ in range(5):
             conn = http.client.HTTPSConnection(cur_host, timeout=30.0, context=SSL_CTX)
             try:
-                hdrs = {"User-Agent": "stream-sync/1.0", "Range": "bytes=0-0"}
+                hdrs = {"User-Agent": "stream-sync/2.0", "Range": "bytes=0-0"}
                 if cur_host.endswith("huggingface.co") and HF_TOKEN:
                     hdrs["Authorization"] = f"Bearer {HF_TOKEN}"
                 conn.request("GET", cur_path, headers=hdrs)
@@ -301,10 +321,17 @@ class SignedUrlCache:
                     return loc
                 if resp.status in (200, 206):
                     return f"https://{cur_host}{cur_path}"
-                raise RuntimeError(f"HF resolve HTTP {resp.status}")
+                raise RuntimeError(f"HF resolve HTTP {resp.status} for {self.repo_id}/{self.rel_path}")
             finally:
                 conn.close()
         raise RuntimeError("Too many redirects")
+
+
+def fetch_hf_full(repo_id: str, revision: str, rel_path: str, expect_size: int) -> bytes:
+    if expect_size == 0:
+        return b""
+    uc = SignedUrlCache(repo_id, revision, rel_path)
+    return fetch_hf_range(uc, 0, expect_size - 1)
 
 
 def fetch_hf_range(url_cache: SignedUrlCache, start: int, end: int) -> bytes:
@@ -319,7 +346,7 @@ def fetch_hf_range(url_cache: SignedUrlCache, start: int, end: int) -> bytes:
             u = urllib.parse.urlsplit(signed_url)
             req_path = u.path + (f"?{u.query}" if u.query else "")
             conn = http.client.HTTPSConnection(u.netloc, timeout=90.0, context=SSL_CTX)
-            hdrs = {"Range": f"bytes={start}-{end}", "User-Agent": "stream-sync/1.0"}
+            hdrs = {"Range": f"bytes={start}-{end}", "User-Agent": "stream-sync/2.0"}
             if u.netloc.endswith("huggingface.co") and HF_TOKEN:
                 hdrs["Authorization"] = f"Bearer {HF_TOKEN}"
             conn.request("GET", req_path, headers=hdrs)
@@ -353,8 +380,111 @@ def fetch_hf_range(url_cache: SignedUrlCache, start: int, end: int) -> bytes:
     raise RuntimeError(f"HF fetch failed bytes={start}-{end}: {last_err}")
 
 
-def lock_key_for(dst_rel: str) -> str:
-    h = hashlib.sha1(dst_rel.encode("utf-8")).hexdigest()[:20]
+def _should_skip_path(rel_path: str, is_dir: bool, inc: list[str], exc: list[str]) -> bool:
+    norm = rel_path.strip("/") + ("/" if is_dir else "")
+    parts = rel_path.strip("/").split("/")
+    if any(p in SKIP_DIR_NAMES for p in parts):
+        return True
+    for ex in exc:
+        ex_norm = ex.lstrip("/")
+        if norm.startswith(ex_norm) or rel_path.lstrip("/").startswith(ex_norm.rstrip("/") + "/"):
+            return True
+    if inc:
+        if is_dir:
+            # Traverse directory if it is inside an included prefix OR is an ancestor of an included prefix
+            ok = any(norm.startswith(ip.lstrip("/")) or ip.lstrip("/").startswith(norm) for ip in inc)
+            if not ok:
+                return True
+        else:
+            if not any(norm.startswith(ip.lstrip("/")) for ip in inc):
+                return True
+    return False
+
+
+def hf_tree_page(path_and_query: str) -> tuple[list[dict], str | None]:
+    for attempt in range(1, 6):
+        conn = http.client.HTTPSConnection("huggingface.co", timeout=30.0, context=SSL_CTX)
+        try:
+            hdrs = {"User-Agent": "stream-sync/2.0"}
+            if HF_TOKEN:
+                hdrs["Authorization"] = f"Bearer {HF_TOKEN}"
+            conn.request("GET", path_and_query, headers=hdrs)
+            resp = conn.getresponse()
+            body = resp.read()
+            if resp.status == 404:
+                return [], None
+            if resp.status != 200:
+                raise RuntimeError(f"HF tree HTTP {resp.status}: {body[:160]!r}")
+            link = resp.getheader("Link") or ""
+            next_pq = None
+            m = re.search(r'<(?:https://huggingface\.co)?(/api/[^>]+)>;\s*rel="next"', link)
+            if m:
+                next_pq = m.group(1)
+            return json.loads(body.decode("utf-8")), next_pq
+        except Exception:
+            if attempt == 5:
+                raise
+            time.sleep(1.5 * attempt)
+        finally:
+            conn.close()
+    return [], None
+
+
+def get_or_build_repo_manifest(
+    repo_id: str,
+    revision: str,
+    dst_subdir: str,
+    inc: list[str],
+    exc: list[str],
+) -> list[dict]:
+    sig_str = json.dumps([repo_id, revision, dst_subdir, inc, exc], sort_keys=True)
+    cache_id = hashlib.sha1(sig_str.encode("utf-8")).hexdigest()[:20]
+    cache_key = f"{OSS_PREFIX}/_pipeline/cloud_relay/repo_manifests/{cache_id}.jsonl"
+
+    cached = oss_get_bytes(cache_key, allow_404=True)
+    if cached is not None:
+        return [json.loads(ln) for ln in cached.decode("utf-8").splitlines() if ln.strip()]
+
+    log(f"BFS listing HF tree {repo_id}@{revision} -> {dst_subdir}")
+    qrev = urllib.parse.quote(revision, safe="")
+    dirs = [""]
+    files: list[dict] = []
+    while dirs:
+        cur = dirs.pop(0)
+        qcur = ("/" + urllib.parse.quote(cur, safe="/")) if cur else ""
+        pq: str | None = f"/api/datasets/{repo_id}/tree/{qrev}{qcur}?limit=1000"
+        while pq:
+            entries, pq = hf_tree_page(pq)
+            for ent in entries:
+                etype = ent.get("type")
+                epath = ent.get("path", "")
+                if not epath or epath in (".gitattributes",):
+                    continue
+                if etype == "directory":
+                    if not _should_skip_path(epath, True, inc, exc):
+                        dirs.append(epath)
+                elif etype == "file":
+                    if _should_skip_path(epath, False, inc, exc):
+                        continue
+                    lfs = ent.get("lfs")
+                    sz = int(lfs["size"]) if isinstance(lfs, dict) and "size" in lfs else int(ent.get("size") or 0)
+                    files.append({
+                        "repo_id": repo_id,
+                        "revision": revision,
+                        "rel_path": epath,
+                        "dst_rel": f"{dst_subdir.strip('/')}/{epath}",
+                        "size": sz,
+                    })
+
+    files.sort(key=lambda r: r["rel_path"])
+    raw_jsonl = "\n".join(json.dumps(r, ensure_ascii=False) for r in files).encode("utf-8")
+    oss_put_bytes(cache_key, raw_jsonl, "application/x-ndjson")
+    log(f"Cached manifest {repo_id}: {len(files)} files ({sum(r['size'] for r in files)/1024**3:.2f} GiB)")
+    return files
+
+
+def lock_key_for(lock_name: str) -> str:
+    h = hashlib.sha1(lock_name.encode("utf-8")).hexdigest()[:22]
     return f"{OSS_PREFIX}/_pipeline/cloud_relay/locks/{h}.json"
 
 
@@ -362,48 +492,64 @@ def worker_hb_key() -> str:
     return f"{OSS_PREFIX}/_pipeline/cloud_relay/workers/{WORKER_ID}.json"
 
 
-def try_claim_task(row: dict) -> tuple[bool, str | None]:
-    dst_rel = row["dst_rel"]
-    target_key = f"{OSS_PREFIX}/{dst_rel}"
-    expect_size = int(row["size"])
-    if oss_head_size(target_key) == expect_size:
-        return False, None
+def report_worker_hb(stats: dict, current_label: str, pct: float, spd: float) -> None:
+    try:
+        oss_put_json(worker_hb_key(), {
+            "worker_id": WORKER_ID,
+            "track": WORKER_TRACK,
+            "current_job": stats.get("current_job", ""),
+            "current_file": current_label,
+            "done_parts": stats.get("cur_done", 0),
+            "total_parts": stats.get("cur_total", 0),
+            "file_pct": round(pct, 2),
+            "speed_mib_s": round(spd, 2),
+            "session_gib": round(stats["bytes_done"] / 1024**3, 3),
+            "files_done": stats["files_done"],
+            "global_obs_done": stats.get("global_obs_done", 0),
+            "global_obs_total": stats.get("global_obs_total", 1139),
+            "updated_at": time.time(),
+        })
+    except Exception:
+        pass
 
-    lkey = lock_key_for(dst_rel)
-    prev_uid = None
+
+def try_claim_lock(lock_name: str, check_done_fn=None) -> tuple[bool, dict]:
+    if check_done_fn and check_done_fn():
+        return False, {}
+    lkey = lock_key_for(lock_name)
     raw = oss_get_bytes(lkey, allow_404=True)
     now = time.time()
+    prev_info: dict = {}
     if raw:
         try:
-            info = json.loads(raw.decode("utf-8"))
-            if info.get("status") == "done" and oss_head_size(target_key) == expect_size:
-                return False, None
-            age = now - float(info.get("updated_at", 0))
-            if info.get("status") == "running" and info.get("worker_id") != WORKER_ID and age < LOCK_TTL_SEC:
-                return False, None
-            prev_uid = info.get("upload_id")
+            prev_info = json.loads(raw.decode("utf-8"))
+            if prev_info.get("status") == "done":
+                if check_done_fn is None or check_done_fn():
+                    return False, prev_info
+            age = now - float(prev_info.get("updated_at", 0))
+            if prev_info.get("status") == "running" and prev_info.get("worker_id") != WORKER_ID and age < LOCK_TTL_SEC:
+                return False, prev_info
         except Exception:
-            pass
+            prev_info = {}
 
-    oss_put_json(lkey, {
+    claim = {
         "worker_id": WORKER_ID,
-        "dst_rel": dst_rel,
-        "size": expect_size,
-        "upload_id": prev_uid,
+        "lock_name": lock_name,
+        "upload_id": prev_info.get("upload_id"),
         "status": "running",
         "updated_at": now,
-    })
-    time.sleep(1.8 + random.random() * 0.8)
+    }
+    oss_put_json(lkey, claim)
+    time.sleep(1.5 + random.random() * 0.7)
     verify_raw = oss_get_bytes(lkey, allow_404=True)
     if not verify_raw:
-        return False, None
+        return False, prev_info
     if json.loads(verify_raw.decode("utf-8")).get("worker_id") != WORKER_ID:
-        return False, None
-    return True, prev_uid
+        return False, prev_info
+    return True, prev_info
 
 
-def transfer_file(row: dict, prev_uid: str | None, stats: dict) -> bool:
-    """Returns True if completed, False if paused gracefully due to MAX_RUNTIME_SEC."""
+def transfer_large_file(row: dict, prev_uid: str | None, stats: dict) -> bool:
     repo_id = row["repo_id"]
     revision = row.get("revision", "main")
     rel_path = row["rel_path"]
@@ -415,8 +561,7 @@ def transfer_file(row: dict, prev_uid: str | None, stats: dict) -> bool:
 
     if total_size <= PART_SIZE:
         data = fetch_hf_range(url_cache, 0, total_size - 1) if total_size > 0 else b""
-        qkey = "/" + urllib.parse.quote(target_key, safe="/")
-        oss_call("PUT", qkey, f"/{OSS_BUCKET}/{target_key}", body=data, content_type="application/octet-stream")
+        oss_put_bytes(target_key, data)
         oss_put_json(lkey, {"worker_id": WORKER_ID, "dst_rel": dst_rel, "size": total_size, "status": "done", "updated_at": time.time()})
         stats["files_done"] += 1
         stats["bytes_done"] += total_size
@@ -440,18 +585,7 @@ def transfer_file(row: dict, prev_uid: str | None, stats: dict) -> bool:
         upload_id = oss_init_multipart(target_key)
 
     todo_parts = [p for p in range(1, total_parts + 1) if p not in etags]
-    log(f"START {rel_path} ({total_size/1024**3:.2f} GiB) resumed={len(etags)}/{total_parts} todo={len(todo_parts)}")
-
-    oss_put_json(lkey, {
-        "worker_id": WORKER_ID,
-        "dst_rel": dst_rel,
-        "size": total_size,
-        "upload_id": upload_id,
-        "done_parts": len(etags),
-        "total_parts": total_parts,
-        "status": "running",
-        "updated_at": time.time(),
-    })
+    log(f"START {dst_rel} ({total_size/1024**3:.2f} GiB) resumed={len(etags)}/{total_parts} todo={len(todo_parts)}")
 
     t_start = time.time()
     bytes_this_run = 0
@@ -497,6 +631,8 @@ def transfer_file(row: dict, prev_uid: str | None, stats: dict) -> bool:
                 etags[pnum] = etag
                 bytes_this_run += nbytes
                 stats["bytes_done"] += nbytes
+                stats["cur_done"] = len(etags)
+                stats["cur_total"] = total_parts
                 spd = (bytes_this_run / 1024**2) / max(0.001, now - t_start)
                 if now - last_hb >= 25.0 or len(etags) == total_parts:
                     last_hb = now
@@ -504,7 +640,7 @@ def transfer_file(row: dict, prev_uid: str | None, stats: dict) -> bool:
 
             if should_report:
                 pct = 100.0 * len(etags) / total_parts
-                log(f"PROGRESS {rel_path}: {len(etags)}/{total_parts} ({pct:.1f}%) speed={spd:.2f} MiB/s")
+                log(f"PROGRESS {dst_rel}: {len(etags)}/{total_parts} ({pct:.1f}%) speed={spd:.2f} MiB/s")
                 oss_put_json(lkey, {
                     "worker_id": WORKER_ID,
                     "dst_rel": dst_rel,
@@ -516,22 +652,10 @@ def transfer_file(row: dict, prev_uid: str | None, stats: dict) -> bool:
                     "status": "running",
                     "updated_at": now,
                 })
-                oss_put_json(worker_hb_key(), {
-                    "worker_id": WORKER_ID,
-                    "current_file": dst_rel,
-                    "done_parts": len(etags),
-                    "total_parts": total_parts,
-                    "file_pct": round(pct, 2),
-                    "speed_mib_s": round(spd, 2),
-                    "session_gib": round(stats["bytes_done"] / 1024**3, 3),
-                    "files_done": stats["files_done"],
-                    "global_obs_done": stats["global_obs_done"],
-                    "global_obs_total": stats["global_obs_total"],
-                    "updated_at": now,
-                })
+                report_worker_hb(stats, dst_rel, pct, spd)
 
     if graceful_stop and len(etags) < total_parts:
-        log(f"PAUSE {rel_path} at {len(etags)}/{total_parts} parts for next runner resume")
+        log(f"PAUSE {dst_rel} at {len(etags)}/{total_parts} parts")
         oss_put_json(lkey, {
             "worker_id": WORKER_ID,
             "dst_rel": dst_rel,
@@ -540,14 +664,14 @@ def transfer_file(row: dict, prev_uid: str | None, stats: dict) -> bool:
             "done_parts": len(etags),
             "total_parts": total_parts,
             "status": "paused",
-            "updated_at": 0,  # immediately claimable by next runner!
+            "updated_at": 0,
         })
         return False
 
     oss_complete_multipart(target_key, upload_id, etags)
     verified = oss_head_size(target_key)
     if verified != total_size:
-        raise RuntimeError(f"Size mismatch on {rel_path}: {verified} != {total_size}")
+        raise RuntimeError(f"Size mismatch on {dst_rel}: {verified} != {total_size}")
 
     oss_put_json(lkey, {
         "worker_id": WORKER_ID,
@@ -560,39 +684,217 @@ def transfer_file(row: dict, prev_uid: str | None, stats: dict) -> bool:
         "updated_at": time.time(),
     })
     stats["files_done"] += 1
-    log(f"DONE {rel_path} ({total_size/1024**3:.2f} GiB)")
+    log(f"DONE {dst_rel} ({total_size/1024**3:.2f} GiB)")
     return True
 
 
-def load_missing_tasks(stats: dict) -> list[dict]:
-    raw = oss_get_bytes(MANIFEST_KEY)
-    assert raw is not None
-    rows = [json.loads(line) for line in raw.decode("utf-8").splitlines() if line.strip()]
-    obs_rows = [r for r in rows if r.get("rel_path", "").startswith("observations/")]
-    param_rows = [r for r in rows if r.get("rel_path", "").startswith("parameters/")]
+def transfer_small_batch(lock_name: str, batch_rows: list[dict], stats: dict) -> bool:
+    lkey = lock_key_for(lock_name)
+    total = len(batch_rows)
+    done_cnt = 0
+    bytes_run = 0
+    t_start = time.time()
+    last_hb = time.time()
+    mu = threading.Lock()
+    graceful_stop = False
 
-    existing_obs = oss_list_prefix(f"{OSS_PREFIX}/{OBS_SUBDIR}")
-    obs_done = 0
-    missing_obs = []
-    for r in obs_rows:
-        if existing_obs.get(f"{OSS_PREFIX}/{r['dst_rel']}") == int(r["size"]):
-            obs_done += 1
+    log(f"BATCH START {lock_name}: {total} small files ({sum(int(r['size']) for r in batch_rows)/1024**2:.1f} MiB)")
+
+    def do_one(r: dict) -> int:
+        sz = int(r["size"])
+        tkey = f"{OSS_PREFIX}/{r['dst_rel']}"
+        if sz <= PART_SIZE:
+            raw = fetch_hf_full(r["repo_id"], r.get("revision", "main"), r["rel_path"], sz)
+            oss_put_bytes(tkey, raw)
+            return sz
+        # Medium file (16 MiB < sz <= 64 MiB): 4-part multipart
+        uc = SignedUrlCache(r["repo_id"], r.get("revision", "main"), r["rel_path"])
+        uid = oss_init_multipart(tkey)
+        qkey = "/" + urllib.parse.quote(tkey, safe="/")
+        etags = {}
+        nparts = (sz + PART_SIZE - 1) // PART_SIZE
+        for pnum in range(1, nparts + 1):
+            st = (pnum - 1) * PART_SIZE
+            ed = min(sz, st + PART_SIZE) - 1
+            chunk = fetch_hf_range(uc, st, ed)
+            http_p = f"{qkey}?partNumber={pnum}&uploadId={urllib.parse.quote(uid)}"
+            can_r = f"/{OSS_BUCKET}/{tkey}?partNumber={pnum}&uploadId={uid}"
+            _, hdrs, _ = oss_call("PUT", http_p, can_r, body=chunk, content_type="application/octet-stream", timeout=120.0)
+            etags[pnum] = hdrs["etag"].strip()
+        oss_complete_multipart(tkey, uid, etags)
+        return sz
+
+    with ThreadPoolExecutor(max_workers=SMALL_CONCURRENCY) as pool:
+        it = iter(batch_rows)
+        inflight = {}
+        for _ in range(min(SMALL_CONCURRENCY * 2, total)):
+            r = next(it, None)
+            if r is not None:
+                inflight[pool.submit(do_one, r)] = r
+
+        while inflight:
+            fut = next(as_completed(inflight))
+            cur_r = inflight.pop(fut)
+            if time_left() > 90:
+                nxt = next(it, None)
+                if nxt is not None:
+                    inflight[pool.submit(do_one, nxt)] = nxt
+            else:
+                graceful_stop = True
+
+            sz = fut.result()
+            now = time.time()
+            should_hb = False
+            with mu:
+                done_cnt += 1
+                bytes_run += sz
+                stats["files_done"] += 1
+                stats["bytes_done"] += sz
+                stats["cur_done"] = done_cnt
+                stats["cur_total"] = total
+                spd = (bytes_run / 1024**2) / max(0.001, now - t_start)
+                if now - last_hb >= 20.0 or done_cnt == total:
+                    last_hb = now
+                    should_hb = True
+
+            if should_hb:
+                pct = 100.0 * done_cnt / total
+                log(f"BATCH PROGRESS {lock_name}: {done_cnt}/{total} ({pct:.1f}%) speed={spd:.2f} MiB/s")
+                oss_put_json(lkey, {"worker_id": WORKER_ID, "lock_name": lock_name, "status": "running", "updated_at": now})
+                report_worker_hb(stats, f"{cur_r['dst_rel']} [batch {done_cnt}/{total}]", pct, spd)
+
+    if graceful_stop and done_cnt < total:
+        oss_put_json(lkey, {"worker_id": WORKER_ID, "lock_name": lock_name, "status": "paused", "updated_at": 0})
+        return False
+
+    oss_put_json(lkey, {"worker_id": WORKER_ID, "lock_name": lock_name, "status": "done", "updated_at": time.time()})
+    log(f"BATCH DONE {lock_name}: {total} files")
+    return True
+
+
+def run_agibot_section(rows: list[dict], prefix_sub: str, label: str, stats: dict) -> str:
+    """Returns 'worked' (did 1 unit), 'clean' (0 missing), or 'busy' (all claimed by peers), or 'stop'."""
+    if not rows:
+        return "clean"
+    existing = oss_list_prefix(f"{OSS_PREFIX}/AgiBotWorld-Beta/{prefix_sub}")
+    done_n = 0
+    missing = []
+    for r in rows:
+        if existing.get(f"{OSS_PREFIX}/{r['dst_rel']}") == int(r["size"]):
+            done_n += 1
         else:
-            missing_obs.append(r)
+            missing.append(r)
 
-    stats["global_obs_done"] = obs_done
-    stats["global_obs_total"] = len(obs_rows)
-    log(f"SCAN observations: {obs_done}/{len(obs_rows)} on OSS, {len(missing_obs)} missing")
+    if prefix_sub == "observations/":
+        stats["global_obs_done"] = done_n
+        stats["global_obs_total"] = len(rows)
 
-    if missing_obs:
-        random.Random(WORKER_ID).shuffle(missing_obs)
-        return missing_obs
+    log(f"SCAN AgiBot {label}: {done_n}/{len(rows)} on OSS, {len(missing)} missing")
+    if not missing:
+        return "clean"
 
-    existing_params = oss_list_prefix(f"{OSS_PREFIX}/{PARAM_SUBDIR}")
-    missing_params = [r for r in param_rows if existing_params.get(f"{OSS_PREFIX}/{r['dst_rel']}") != int(r["size"])]
-    log(f"SCAN parameters: {len(param_rows)-len(missing_params)}/{len(param_rows)} on OSS, {len(missing_params)} missing")
-    random.Random(WORKER_ID).shuffle(missing_params)
-    return missing_params
+    stats["current_job"] = f"AgiBot-{label}"
+    order = list(missing)
+    random.Random(WORKER_ID).shuffle(order)
+    for row in order:
+        if time_left() <= 180:
+            return "stop"
+        tkey = f"{OSS_PREFIX}/{row['dst_rel']}"
+        expect = int(row["size"])
+        ok, prev = try_claim_lock(row["dst_rel"], check_done_fn=lambda tk=tkey, ex=expect: oss_head_size(tk) == ex)
+        if not ok:
+            continue
+        if not transfer_large_file(row, prev.get("upload_id"), stats):
+            return "stop"
+        return "worked"
+    return "busy"
+
+
+def run_queue_jobs_pass(queue_jobs: list[dict], stats: dict) -> str:
+    rng = random.Random(WORKER_ID)
+    any_busy = False
+    for job in queue_jobs:
+        jid = job.get("job_id", "")
+        if jid in SKIP_COMPLETED_JOBS or jid.startswith("02b_"):
+            continue
+        if job.get("source") != "hf":
+            continue
+        inc = job.get("include_prefixes") or []
+        exc = job.get("exclude_prefixes") or []
+        repos = list(job.get("repos") or [])
+        if len(repos) > 4:
+            # Spread workers across multi-repo jobs (OXE 67, RoboCOIN 820, RH20T 9)
+            rng.shuffle(repos)
+
+        for rp in repos:
+            if time_left() <= 180:
+                return "stop"
+            repo_id = rp["repo_id"]
+            revision = rp.get("revision", "main")
+            dst_subdir = rp["dst_subdir"].strip("/")
+
+            # Fast skip flag if repo was already verified 100% complete on OSS!
+            done_flag_key = f"{OSS_PREFIX}/_pipeline/cloud_relay/repo_done/{hashlib.sha1((jid + ':' + dst_subdir).encode()).hexdigest()[:20]}.json"
+            if oss_get_bytes(done_flag_key, allow_404=True) is not None:
+                continue
+
+            try:
+                all_files = get_or_build_repo_manifest(repo_id, revision, dst_subdir, inc, exc)
+            except Exception as repo_err:
+                log(f"WARN skip repo {repo_id}@{revision} ({jid}): {repo_err}")
+                continue
+            if not all_files:
+                oss_put_json(done_flag_key, {"job_id": jid, "dst_subdir": dst_subdir, "files": 0, "done_at": time.time()})
+                continue
+
+            existing = oss_list_prefix(f"{OSS_PREFIX}/{dst_subdir}/")
+            missing = [r for r in all_files if existing.get(f"{OSS_PREFIX}/{r['dst_rel']}") != int(r["size"])]
+            if not missing:
+                log(f"REPO VERIFIED COMPLETE {jid} -> {dst_subdir} ({len(all_files)} files)")
+                oss_put_json(done_flag_key, {"job_id": jid, "dst_subdir": dst_subdir, "files": len(all_files), "done_at": time.time()})
+                continue
+
+            stats["current_job"] = jid
+            large_missing = [r for r in missing if int(r["size"]) > LARGE_THRESHOLD]
+            small_missing = [r for r in missing if int(r["size"]) <= LARGE_THRESHOLD]
+            log(f"JOB {jid} [{dst_subdir}]: {len(all_files)-len(missing)}/{len(all_files)} done, missing large={len(large_missing)} small={len(small_missing)}")
+
+            # 1) Try small batches first (fast metadata + episodes)
+            if small_missing:
+                batches = [
+                    (idx, small_missing[i : i + SMALL_BATCH_SIZE])
+                    for idx, i in enumerate(range(0, len(small_missing), SMALL_BATCH_SIZE))
+                ]
+                rng.shuffle(batches)
+                for b_idx, b_rows in batches:
+                    if time_left() <= 180:
+                        return "stop"
+                    lname = f"batch:{jid}:{dst_subdir}:{b_idx}:{b_rows[0]['rel_path']}"
+                    ok, _ = try_claim_lock(lname)
+                    if not ok:
+                        any_busy = True
+                        continue
+                    if not transfer_small_batch(lname, b_rows, stats):
+                        return "stop"
+                    return "worked"
+
+            # 2) Try large files
+            if large_missing:
+                rng.shuffle(large_missing)
+                for row in large_missing:
+                    if time_left() <= 180:
+                        return "stop"
+                    tkey = f"{OSS_PREFIX}/{row['dst_rel']}"
+                    expect = int(row["size"])
+                    ok, prev = try_claim_lock(row["dst_rel"], check_done_fn=lambda tk=tkey, ex=expect: oss_head_size(tk) == ex)
+                    if not ok:
+                        any_busy = True
+                        continue
+                    if not transfer_large_file(row, prev.get("upload_id"), stats):
+                        return "stop"
+                    return "worked"
+
+    return "busy" if any_busy else "clean"
 
 
 def main() -> None:
@@ -600,32 +902,80 @@ def main() -> None:
     if not all(req):
         sys.exit("Missing required OSS_* / HF_TOKEN / MANIFEST_KEY environment variables")
 
-    stats = {"files_done": 0, "bytes_done": 0, "global_obs_done": 0, "global_obs_total": 0}
+    raw_mf = oss_get_bytes(MANIFEST_KEY)
+    assert raw_mf is not None
+    agibot_rows = [json.loads(ln) for ln in raw_mf.decode("utf-8").splitlines() if ln.strip()]
+    prop_rows = [r for r in agibot_rows if r.get("rel_path", "").startswith("proprio_stats/")]
+    obs_rows = [r for r in agibot_rows if r.get("rel_path", "").startswith("observations/")]
+    param_rows = [r for r in agibot_rows if r.get("rel_path", "").startswith("parameters/")]
+
+    queue_jobs: list[dict] = []
+    qkey = QUEUE_JSON_KEY or f"{OSS_PREFIX}/_pipeline/cloud_relay/queue_jobs_v2.json"
+    raw_q = oss_get_bytes(qkey, allow_404=True)
+    if raw_q:
+        queue_jobs = json.loads(raw_q.decode("utf-8"))
+        queue_jobs.sort(key=lambda j: int(j.get("queue_priority", 99)))
+        log(f"Loaded {len(queue_jobs)} jobs from {qkey} (track={WORKER_TRACK})")
+
+    stats = {"files_done": 0, "bytes_done": 0, "global_obs_done": 0, "global_obs_total": len(obs_rows)}
+
     while time_left() > 180:
         try:
-            tasks = load_missing_tasks(stats)
-            if not tasks:
-                log("ALL TARGET FILES VERIFIED ON OSS! Exiting cleanly.")
-                return
-            claimed = False
-            for row in tasks:
-                if time_left() <= 180:
-                    break
-                ok, prev_uid = try_claim_task(row)
-                if not ok:
-                    continue
-                claimed = True
-                completed = transfer_file(row, prev_uid, stats)
-                if not completed:
-                    return
+            # P0 for ALL workers: finish AgiBot joint packs (proprio_stats/*.tar) immediately!
+            st_p0 = run_agibot_section(prop_rows, "proprio_stats/", "proprio_stats", stats)
+            if st_p0 == "stop":
                 break
-            if not claimed:
-                log("No unclaimed tasks right now; sleeping 45s.")
-                time.sleep(45)
+            if st_p0 == "worked":
+                continue
+
+            if WORKER_TRACK == "queue" and queue_jobs:
+                # Track Q: clear all 14 remaining HF datasets first, then help AgiBot observations & parameters!
+                st_q = run_queue_jobs_pass(queue_jobs, stats)
+                if st_q == "stop":
+                    break
+                if st_q == "worked":
+                    continue
+                st_obs = run_agibot_section(obs_rows, "observations/", "observations", stats)
+                if st_obs in ("stop", "worked"):
+                    if st_obs == "stop":
+                        break
+                    continue
+                st_par = run_agibot_section(param_rows, "parameters/", "parameters", stats)
+                if st_par == "stop":
+                    break
+                if st_par == "worked":
+                    continue
+            else:
+                # Track W: clear AgiBot observations -> parameters -> remaining HF datasets!
+                st_obs = run_agibot_section(obs_rows, "observations/", "observations", stats)
+                if st_obs == "stop":
+                    break
+                if st_obs == "worked":
+                    continue
+                st_par = run_agibot_section(param_rows, "parameters/", "parameters", stats)
+                if st_par == "stop":
+                    break
+                if st_par == "worked":
+                    continue
+                if queue_jobs:
+                    st_q = run_queue_jobs_pass(queue_jobs, stats)
+                    if st_q == "stop":
+                        break
+                    if st_q == "worked":
+                        continue
+
+            if st_p0 == "clean" and (not queue_jobs or st_q == "clean") and st_obs == "clean" and st_par == "clean":
+                log("ALL AGIBOT & HF QUEUE DATASETS VERIFIED ON OSS! Exiting cleanly.")
+                report_worker_hb(stats, "ALL_DONE", 100.0, 0.0)
+                return
+
+            log("All remaining items currently claimed by active peers; sleeping 45s.")
+            time.sleep(45)
         except Exception as e:
             log(f"WARN loop error: {type(e).__name__}: {e}")
             time.sleep(15)
-    log(f"Reached MAX_RUNTIME_SEC ({MAX_RUNTIME_SEC}s), exiting cleanly after {stats['bytes_done']/1024**3:.2f} GiB.")
+
+    log(f"Reached MAX_RUNTIME_SEC, exiting cleanly after {stats['bytes_done']/1024**3:.2f} GiB.")
 
 
 if __name__ == "__main__":
