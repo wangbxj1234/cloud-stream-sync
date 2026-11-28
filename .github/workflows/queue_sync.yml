@@ -1,0 +1,51 @@
+name: Queue Sync
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "37 */3 * * *"
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  queue:
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: [q1, q2, q3, q4]
+    concurrency:
+      group: queue-sync-${{ matrix.slot }}
+      cancel-in-progress: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run full-queue stream worker
+        env:
+          OSS_BUCKET: ${{ secrets.OSS_BUCKET }}
+          OSS_ENDPOINT: ${{ secrets.OSS_ENDPOINT }}
+          OSS_PREFIX: ${{ secrets.OSS_PREFIX }}
+          OSS_AK: ${{ secrets.OSS_AK }}
+          OSS_SK: ${{ secrets.OSS_SK }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          MANIFEST_KEY: ${{ secrets.MANIFEST_KEY }}
+          WORKER_ID: gha-${{ matrix.slot }}-${{ github.run_id }}
+          WORKER_TRACK: "queue"
+          CONCURRENCY: "12"
+          SMALL_CONCURRENCY: "20"
+          PART_MB: "16"
+          MAX_RUNTIME_SEC: "19800"
+        run: |
+          python3 -m pip install --quiet certifi
+          python3 -u stream_worker.py
+
+      - name: Chain next batch if needed
+        if: matrix.slot == 'q1' && always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run queue_sync.yml || true
