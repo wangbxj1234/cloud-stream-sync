@@ -401,8 +401,12 @@ def _should_skip_path(rel_path: str, is_dir: bool, inc: list[str], exc: list[str
     return False
 
 
-def hf_tree_page(path_and_query: str) -> tuple[list[dict], str | None]:
-    for attempt in range(1, 6):
+def hf_tree_page(path_and_query: str, touch=None) -> tuple[list[dict], str | None]:
+    hard = 0
+    limited = 0
+    while True:
+        if touch:
+            touch()
         conn = http.client.HTTPSConnection("huggingface.co", timeout=30.0, context=SSL_CTX)
         try:
             hdrs = {"User-Agent": "stream-sync/2.0"}
@@ -413,6 +417,12 @@ def hf_tree_page(path_and_query: str) -> tuple[list[dict], str | None]:
             body = resp.read()
             if resp.status == 404:
                 return [], None
+            if resp.status == 429:
+                limited += 1
+                if limited >= 20:
+                    raise RuntimeError(f"HF tree HTTP 429: {body[:160]!r}")
+                time.sleep(15)
+                continue
             if resp.status != 200:
                 raise RuntimeError(f"HF tree HTTP {resp.status}: {body[:160]!r}")
             link = resp.getheader("Link") or ""
@@ -421,13 +431,15 @@ def hf_tree_page(path_and_query: str) -> tuple[list[dict], str | None]:
             if m:
                 next_pq = m.group(1)
             return json.loads(body.decode("utf-8")), next_pq
+        except RuntimeError:
+            raise
         except Exception:
-            if attempt == 5:
+            hard += 1
+            if hard >= 5:
                 raise
-            time.sleep(1.5 * attempt)
+            time.sleep(1.5 * hard)
         finally:
             conn.close()
-    return [], None
 
 
 def get_or_build_repo_manifest(
@@ -441,40 +453,58 @@ def get_or_build_repo_manifest(
     cache_id = hashlib.sha1(sig_str.encode("utf-8")).hexdigest()[:20]
     cache_key = f"{OSS_PREFIX}/_pipeline/cloud_relay/repo_manifests/{cache_id}.jsonl"
 
+    def parse(raw: bytes) -> list[dict]:
+        return [json.loads(ln) for ln in raw.decode("utf-8").splitlines() if ln.strip()]
+
     cached = oss_get_bytes(cache_key, allow_404=True)
     if cached is not None:
-        return [json.loads(ln) for ln in cached.decode("utf-8").splitlines() if ln.strip()]
+        return parse(cached)
 
-    log(f"BFS listing HF tree {repo_id}@{revision} -> {dst_subdir}")
+    lock_name = f"manifest:{cache_id}"
+    ok, _prev = try_claim_lock(lock_name)
+    if not ok:
+        raise RuntimeError(f"manifest build busy {repo_id}")
+    cached = oss_get_bytes(cache_key, allow_404=True)
+    if cached is not None:
+        return parse(cached)
+
+    def touch() -> None:
+        oss_put_json(lock_key_for(lock_name), {
+            "worker_id": WORKER_ID,
+            "lock_name": lock_name,
+            "status": "running",
+            "updated_at": time.time(),
+        })
+
+    log(f"Recursive listing HF tree {repo_id}@{revision} -> {dst_subdir}")
     qrev = urllib.parse.quote(revision, safe="")
-    dirs = [""]
+    pq: str | None = f"/api/datasets/{repo_id}/tree/{qrev}?recursive=1&limit=1000"
     files: list[dict] = []
-    while dirs:
-        cur = dirs.pop(0)
-        qcur = ("/" + urllib.parse.quote(cur, safe="/")) if cur else ""
-        pq: str | None = f"/api/datasets/{repo_id}/tree/{qrev}{qcur}?limit=1000"
-        while pq:
-            entries, pq = hf_tree_page(pq)
-            for ent in entries:
-                etype = ent.get("type")
-                epath = ent.get("path", "")
-                if not epath or epath in (".gitattributes",):
-                    continue
-                if etype == "directory":
-                    if not _should_skip_path(epath, True, inc, exc):
-                        dirs.append(epath)
-                elif etype == "file":
-                    if _should_skip_path(epath, False, inc, exc):
-                        continue
-                    lfs = ent.get("lfs")
-                    sz = int(lfs["size"]) if isinstance(lfs, dict) and "size" in lfs else int(ent.get("size") or 0)
-                    files.append({
-                        "repo_id": repo_id,
-                        "revision": revision,
-                        "rel_path": epath,
-                        "dst_rel": f"{dst_subdir.strip('/')}/{epath}",
-                        "size": sz,
-                    })
+    pages = 0
+    while pq:
+        entries, pq = hf_tree_page(pq, touch=touch)
+        pages += 1
+        for ent in entries:
+            etype = ent.get("type")
+            epath = ent.get("path", "")
+            if etype != "file" or not epath or epath in (".gitattributes",):
+                continue
+            if _should_skip_path(epath, False, inc, exc):
+                continue
+            lfs = ent.get("lfs")
+            sz = int(lfs["size"]) if isinstance(lfs, dict) and "size" in lfs else int(ent.get("size") or 0)
+            files.append({
+                "repo_id": repo_id,
+                "revision": revision,
+                "rel_path": epath,
+                "dst_rel": f"{dst_subdir.strip('/')}/{epath}",
+                "size": sz,
+            })
+        if pages % 20 == 0:
+            log(f"Listing {repo_id}: {pages} pages, {len(files)} files")
+
+    if not files:
+        raise RuntimeError(f"empty tree {repo_id}@{revision}")
 
     files.sort(key=lambda r: r["rel_path"])
     raw_jsonl = "\n".join(json.dumps(r, ensure_ascii=False) for r in files).encode("utf-8")
